@@ -71,11 +71,14 @@
             const t = e.target;
             const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(t && t.tagName) || (t && t.isContentEditable);
             const aboutOpen = this.aboutModal && this.aboutModal.classList.contains('open');
+            // A Cmd/Ctrl/Alt chord is the browser's or OS's (Cmd+Shift+[ switches
+            // tab, Cmd+Z, Cmd+= …), never ours. Shift alone is fine: Z, ?, > need it.
+            const chord = e.metaKey || e.ctrlKey || e.altKey;
             const ctx = this._hotkeyContext();
             for (const b of InteractiveEAFramework.HOTKEYS) {
                 if (!b.keys.includes(e.key)) continue;
                 if (b.when && !b.when(ctx)) continue;
-                if (!b.global && (typing || aboutOpen)) return; // guards block all but Escape
+                if (!b.global && (typing || aboutOpen || chord)) return; // guards block all but Escape
                 b.run(this, e);
                 return;
             }
