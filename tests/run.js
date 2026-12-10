@@ -3455,6 +3455,140 @@ check('MIDIModality.start() paces the DAG-callback loop to the synced BPM (16th-
     midi.stop();
 });
 
+// --- EEG over OSC (services/OSCInput.js, scripts/lib/osc.js, EEGSonificationIndividual) ---
+console.log('\nEEG over OSC:');
+{
+    const osc = require('../scripts/lib/osc.js');
+    const N = osc.EEG_INPUTS.length;
+    const powersAt = (k) => osc.EEG_INPUTS.map((_, i) => 0.5 + 0.1 * i + 0.2 * Math.sin(k * (i + 1)));
+    // A fresh service with a hand-driven clock, fed one window per 500 ms, as the
+    // sender emits it: 12 one-float messages in a burst.
+    const setup = () => {
+        const env = load();
+        const input = env.sandbox.window.OSCInput;
+        const clock = { t: 1000 };
+        input._now = () => clock.t;
+        input.enabled = input.connected = true;
+        const deliver = (bufs) => bufs.forEach(b => input.handleMessage(osc.decode(b)));
+        const send = (powers) => { clock.t += 500; deliver(osc.bandpowerMessages(powers)); };
+        return { env, input, clock, send, deliver };
+    };
+    const NANS = new Array(N).fill(NaN);
+
+    check('a window is 12 one-float messages on the agreed addresses, and survives a bundle', () => {
+        const bufs = osc.bandpowerMessages(powersAt(1));
+        assert(bufs.map(b => osc.decode(b).address).join() === [
+            'TP9', 'AF7', 'AF8', 'TP10'].flatMap(e => ['theta', 'alpha', 'beta'].map(b => `/eeg/power/${e}/${b}`)).join(),
+            'addresses or their order changed');
+        const size = (b) => { const s = Buffer.alloc(4); s.writeInt32BE(b.length); return s; };
+        const bundle = Buffer.concat([Buffer.from('#bundle\0'), Buffer.alloc(8), ...bufs.flatMap(b => [size(b), b])]);
+        const parts = osc.unbundle(bundle).map(osc.decode);
+        assert(parts.length === N, `bundle split into ${parts.length}`);
+        parts.forEach((m, i) => assert(m.types === 'f' && Math.abs(m.args[0] - powersAt(1)[i]) < 1e-6, `message ${i} differs`));
+    });
+    check('each address drives its own input, whatever order the burst arrives in', () => {
+        const { input, clock, send, deliver } = setup();
+        for (let k = 1; k <= 40; k++) send(powersAt(0));
+        const bumped = powersAt(0);
+        bumped[4] += 1;                                        // AF7 alpha
+        clock.t += 500;
+        deliver(osc.bandpowerMessages(bumped).reverse());
+        assert(input.received === 41 && input.incomplete === 0, `${input.received} windows, ${input.incomplete} incomplete`);
+        clock.t += 500;
+        const f = input.sample().features;
+        assert(f.length === N && f[4] > 0.9, `AF7 alpha should jump, got ${f[4]}`);
+        assert(f.every((v, i) => i === 4 || Math.abs(v) < 0.01), 'only AF7 alpha should move');
+    });
+    check('a window that loses a message is dropped, and the next one still assembles', () => {
+        const { input, clock, send, deliver } = setup();
+        for (let k = 1; k <= 10; k++) send(powersAt(k));
+        clock.t += 500;
+        const held = JSON.stringify(input.sample());
+        deliver(osc.bandpowerMessages(powersAt(99)).filter((_, i) => i !== 5));     // lost AF7 beta
+        send(powersAt(11));                                    // a repeat of TP9 theta: drop the partial
+        assert(input.incomplete === 1 && input.received === 11, `${input.received} / ${input.incomplete}`);
+        clock.t += 500;
+        deliver(osc.bandpowerMessages(powersAt(99)).slice(0, 6));                   // half a window...
+        clock.t += 400;
+        deliver(osc.bandpowerMessages(powersAt(12)).slice(6));                      // ...and the other half, late
+        assert(input.incomplete === 2 && input.received === 11, 'a window was pieced together from two');
+        assert(held !== JSON.stringify(input.sample()), 'window 11 should have counted');
+    });
+    check('rejected (NaN) windows are held through and never touch the baseline', () => {
+        const { input, clock, send } = setup();
+        for (let k = 1; k <= 10; k++) send(powersAt(k));
+        clock.t += 500;
+        const held = JSON.stringify(input.sample()), stats = JSON.stringify(input._stats);
+        send(NANS);
+        const oneBad = powersAt(11);
+        oneBad[7] = NaN;
+        send(oneBad);
+        clock.t -= 500;
+        assert(JSON.stringify(input.sample()) === held, 'the last good sample should be held');
+        assert(JSON.stringify(input._stats) === stats, 'a rejected window changed the baseline');
+        assert(input.rejected === 2 && input.received === 12, 'counts are wrong');
+        send(powersAt(14));
+        assert(input.sample().features.every(Number.isFinite), 'should recover');
+    });
+    check('a lost signal, or endless rejections, ends in null rather than a held drone', () => {
+        const a = setup();
+        a.send(powersAt(1));
+        a.clock.t += 4000;
+        assert(a.input.sample() === null && /lost/.test(a.input.status()), a.input.status());
+        const b = setup();
+        b.send(powersAt(1));
+        for (let k = 2; k <= 25; k++) b.send(NANS);
+        assert(b.input.sample() === null && /No valid/.test(b.input.status()), b.input.status());
+    });
+    check('values glide to a new reading over one update interval', () => {
+        const { input, clock, send } = setup();
+        for (let k = 1; k <= 10; k++) send(powersAt(k));
+        const start = input.sample().features[0];
+        clock.t += 250;
+        const mid = input.sample().features[0];
+        clock.t += 250;
+        const end = input.sample().features[0];
+        assert(Math.abs(mid - (start + end) / 2) < 1e-9 && start !== end, `${start} ${mid} ${end}`);
+    });
+    check('an unexpected address or argument count is reported, not consumed', () => {
+        const { input } = setup();
+        input.handleMessage({ address: '/eeg/power/TP9/delta', args: [0.5] });
+        assert(/unexpected address/.test(input.status()), input.status());
+        input.handleMessage({ address: '/eeg/power/TP9/theta', args: [1, 0.5] });
+        assert(/expected 1 argument/.test(input.status()) && input._parts.size === 0, input.status());
+    });
+    check('EEG individuals: silent without a signal, sounding with one', () => {
+        const { env, clock, send } = setup();
+        const notes = [];
+        env.sandbox.window.framework.sharedMIDI.sendNote = (pitch, vel) => notes.push([pitch, vel]);
+        const inds = Array.from({ length: 30 }, () => new env.classes.EEGSonificationIndividual());
+        inds.forEach(ind => { ind.wiredDAG(); for (let i = 0; i < 50; i++) ind.evaluateDAG(); });
+        assert(notes.length === 0, 'played without a signal');
+        let sounding = 0;
+        for (const ind of inds) {
+            const before = notes.length;
+            for (let k = 1; k <= 60; k++) {
+                send(powersAt(k));
+                for (let j = 0; j < 5; j++) { ind.evaluateDAG(); clock.t += 100; }
+                clock.t -= 500;
+            }
+            if (notes.length > before) sounding++;
+            ind.visualize(env.makeCanvas(128, 128));
+        }
+        assert(notes.every(([p, v]) => Number.isFinite(p) && Number.isFinite(v)), 'non-finite note');
+        assert(sounding >= 24, `only ${sounding} of 30 made a sound in 30 s`);
+    });
+    check('stopping one EEG individual leaves another one playing', () => {
+        const { env } = setup();
+        const E = env.classes.EEGSonificationIndividual, a = new E(), b = new E();
+        a.playMIDI();
+        b.stopMIDI();
+        assert(a.midiModality.isRunning && a.playheadFraction() === 0, 'a should still be playing');
+        a.stopMIDI();
+        assert(!a.midiModality.isRunning && a.playheadFraction() === null, 'a should have stopped');
+    });
+}
+
 (async () => {
     if (asyncChecks.length) console.log('\nAsync checks:');
     for (const { name, fn } of asyncChecks) {
